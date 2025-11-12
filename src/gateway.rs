@@ -25,6 +25,9 @@ const MAX_DELAY_MS: u64 = 10000; // 10 seconds
 // Cache activation idempotency key.
 const CACHE_KEY: &str = "IridiumCacheKey";
 
+// Optional header to specify cache TTL in seconds per namespace
+const CACHE_TTL_KEY: &str = "IridiumCacheTTL";
+
 // LRU sizing
 const CACHE_SIZE_LIMIT: usize = 1024 * 1024; // 1MB
 const CACHE_SHARD_CAPACITY: usize = CACHE_SIZE_LIMIT * 100; // MB
@@ -55,6 +58,7 @@ lazy_static::lazy_static! {
 #[derive(Default)]
 pub struct RetryCtx {
     pub retries: u8,
+    pub cache_ttl_secs: Option<u64>,
 }
 
 /// The gateway type
@@ -166,12 +170,25 @@ impl ProxyHttp for IridiumGateway {
 
     // Decide if the request is cacheable and what cache backend to use.
     // Ideally only `session.cache` should be modified here.
-    fn request_cache_filter(&self, session: &mut Session, _ctx: &mut Self::CTX) -> Result<()> {
+    fn request_cache_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<()> {
         if std::env::var("IRIDIUM_FORCE_CACHE_DISABLE").is_ok() {
             return Ok(());
         }
         if session.req_header().headers.contains_key(CACHE_KEY) {
             log::info!("request_cache_filter: enabling session cache");
+
+            // Parse optional TTL header
+            if let Some(ttl_header) = session.req_header().headers.get(CACHE_TTL_KEY) {
+                if let Ok(ttl_str) = ttl_header.to_str() {
+                    if let Ok(ttl) = ttl_str.trim().parse::<u64>() {
+                        ctx.cache_ttl_secs = Some(ttl);
+                        log::info!("request_cache_filter: using custom TTL of {} seconds", ttl);
+                    } else {
+                        log::warn!("request_cache_filter: invalid TTL value '{}', using default", ttl_str);
+                    }
+                }
+            }
+
             session.cache.enable(
                 &*CACHE_STORAGE,
                 Some(&*CACHE_MANAGER),
@@ -188,7 +205,7 @@ impl ProxyHttp for IridiumGateway {
         &self,
         _session: &Session,
         resp: &ResponseHeader,
-        _ctx: &mut Self::CTX,
+        ctx: &mut Self::CTX,
     ) -> Result<RespCacheable> {
         log::info!("response_cache_filter: decide if the response is cacheable");
         if !resp.status.is_success() {
@@ -197,10 +214,14 @@ impl ProxyHttp for IridiumGateway {
                 "Only success responses are cacheable",
             )));
         }
-        log::info!("cacheable");
+
+        // Use custom TTL if provided, otherwise use default
+        let ttl_secs = ctx.cache_ttl_secs.unwrap_or(CACHE_TTL_SECS);
+        log::info!("cacheable with TTL of {} seconds", ttl_secs);
+
         let now = SystemTime::now();
         let fresh_until = now
-            .checked_add(Duration::from_secs(CACHE_TTL_SECS))
+            .checked_add(Duration::from_secs(ttl_secs))
             .unwrap_or(SystemTime::UNIX_EPOCH);
         let cache_meta = CacheMeta::new(fresh_until, now, 0, 0, resp.clone());
         Ok(RespCacheable::Cacheable(cache_meta))
@@ -273,4 +294,133 @@ fn main() {
     server.add_service(prometheus_service);
 
     server.run_forever();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pingora_http::ResponseHeader;
+    use std::time::{SystemTime, Duration};
+
+    #[test]
+    fn test_retry_ctx_default() {
+        let ctx = RetryCtx::default();
+        assert_eq!(ctx.retries, 0);
+        assert_eq!(ctx.cache_ttl_secs, None);
+    }
+
+    #[test]
+    fn test_retry_ctx_with_custom_ttl() {
+        let ctx = RetryCtx {
+            retries: 0,
+            cache_ttl_secs: Some(120),
+        };
+        assert_eq!(ctx.cache_ttl_secs, Some(120));
+    }
+
+    #[test]
+    fn test_cache_ttl_logic_default() {
+        // Test the TTL selection logic with default
+        let ctx = RetryCtx::default();
+        let ttl_secs = ctx.cache_ttl_secs.unwrap_or(CACHE_TTL_SECS);
+        assert_eq!(ttl_secs, CACHE_TTL_SECS);
+        assert_eq!(ttl_secs, 300);
+    }
+
+    #[test]
+    fn test_cache_ttl_logic_custom() {
+        // Test the TTL selection logic with custom value
+        let custom_ttl = 60;
+        let ctx = RetryCtx {
+            retries: 0,
+            cache_ttl_secs: Some(custom_ttl),
+        };
+        let ttl_secs = ctx.cache_ttl_secs.unwrap_or(CACHE_TTL_SECS);
+        assert_eq!(ttl_secs, custom_ttl);
+    }
+
+    #[test]
+    fn test_cache_meta_ttl_calculation_default() {
+        // Test that CacheMeta is created with correct TTL (default)
+        let ttl_secs = CACHE_TTL_SECS;
+        let now = SystemTime::now();
+        let fresh_until = now
+            .checked_add(Duration::from_secs(ttl_secs))
+            .unwrap();
+
+        let resp = ResponseHeader::build(200, None).unwrap();
+        let cache_meta = CacheMeta::new(fresh_until, now, 0, 0, resp);
+
+        // Verify the fresh_until time is approximately correct
+        let calculated_ttl = cache_meta
+            .fresh_until()
+            .duration_since(now)
+            .unwrap()
+            .as_secs();
+
+        // Allow small variance for computation time
+        assert!(calculated_ttl >= ttl_secs - 1 && calculated_ttl <= ttl_secs);
+    }
+
+    #[test]
+    fn test_cache_meta_ttl_calculation_custom() {
+        // Test that CacheMeta is created with correct TTL (custom 60 seconds)
+        let ttl_secs = 60;
+        let now = SystemTime::now();
+        let fresh_until = now
+            .checked_add(Duration::from_secs(ttl_secs))
+            .unwrap();
+
+        let resp = ResponseHeader::build(200, None).unwrap();
+        let cache_meta = CacheMeta::new(fresh_until, now, 0, 0, resp);
+
+        // Verify the fresh_until time is approximately correct
+        let calculated_ttl = cache_meta
+            .fresh_until()
+            .duration_since(now)
+            .unwrap()
+            .as_secs();
+
+        // Allow small variance for computation time
+        assert!(calculated_ttl >= ttl_secs - 1 && calculated_ttl <= ttl_secs);
+    }
+
+    #[test]
+    fn test_cache_header_constants() {
+        // Verify the header name constants are correctly defined
+        assert_eq!(CACHE_KEY, "IridiumCacheKey");
+        assert_eq!(CACHE_TTL_KEY, "IridiumCacheTTL");
+    }
+
+    #[test]
+    fn test_default_ttl_constant() {
+        // Verify the default TTL constant
+        assert_eq!(CACHE_TTL_SECS, 300);
+    }
+
+    #[test]
+    fn test_various_custom_ttl_values() {
+        // Test various TTL values that might be used
+        let test_cases = vec![
+            10,      // 10 seconds
+            60,      // 1 minute
+            300,     // 5 minutes (default)
+            600,     // 10 minutes
+            3600,    // 1 hour
+        ];
+
+        for ttl in test_cases {
+            let ctx = RetryCtx {
+                retries: 0,
+                cache_ttl_secs: Some(ttl),
+            };
+            let resolved_ttl = ctx.cache_ttl_secs.unwrap_or(CACHE_TTL_SECS);
+            assert_eq!(resolved_ttl, ttl);
+
+            // Verify we can create a proper future timestamp
+            let now = SystemTime::now();
+            let future = now.checked_add(Duration::from_secs(ttl));
+            assert!(future.is_some());
+        }
+    }
 }
